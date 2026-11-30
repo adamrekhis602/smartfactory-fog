@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SmartFactory Fog - Tableau de bord</title>
+<style>
+  :root {
+    --bg: #f4f6f8; --card: #ffffff; --ink: #1c2430; --muted: #667085; --line: #e3e7ec;
+    --ok: #1f8a4c; --okbg: #e7f5ec; --warn: #b26a00; --warnbg: #fff3de;
+    --bad: #c0352b; --badbg: #fde9e7; --acc: #1d4e89; --accbg: #e8eff8; --nego: #6941c6; --negobg: #f1ebfd;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+  header { display: flex; align-items: center; gap: 14px; padding: 14px 24px; background: var(--card);
+           border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 18px; margin: 0; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  .conn { margin-left: auto; font-size: 13px; padding: 4px 10px; border-radius: 99px; }
+  main { padding: 18px 24px; display: grid; gap: 16px; grid-template-columns: 1fr 340px; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; grid-column: 1 / -1; }
+  @media (max-width: 900px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+  .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .kpi .lbl { font-size: 12px; color: var(--muted); }
+  .kpi .val { font-size: 26px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .kpi .val small { font-size: 14px; color: var(--muted); font-weight: 500; }
+  .machines { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  @media (max-width: 900px) { .machines { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .card.dead { opacity: .75; border-color: var(--bad); }
+  .top { display: flex; align-items: baseline; justify-content: space-between; }
+  .name { font-size: 20px; font-weight: 700; }
+  .pc { color: var(--muted); font-size: 13px; }
+  .pill { display: inline-block; font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 99px; }
+  .s-ok { background: var(--okbg); color: var(--ok); } .s-warn { background: var(--warnbg); color: var(--warn); }
+  .s-bad { background: var(--badbg); color: var(--bad); } .s-acc { background: var(--accbg); color: var(--acc); }
+  .s-gray { background: #eef0f3; color: var(--muted); }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0; }
+  .rate { margin: 8px 0 12px; }
+  .rate .num { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .rate .num small { font-size: 13px; color: var(--muted); font-weight: 500; }
+  .bar { height: 10px; background: #eef0f3; border-radius: 99px; overflow: hidden; position: relative; }
+  .bar i { display: block; height: 100%; background: var(--acc); border-radius: 99px; transition: width .4s; }
+  .bar .mark { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--ink); opacity: .35; }
+  .scale { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 3px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  td { padding: 5px 0; border-top: 1px solid var(--line); }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .hot { color: var(--bad); }
+  .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+  button { font: inherit; font-size: 13px; font-weight: 600; padding: 8px 6px; border-radius: 8px;
+           border: 1px solid var(--line); background: #fff; cursor: pointer; }
+  button:hover { background: #f2f4f7; }
+  button.b-bad { color: var(--bad); border-color: #f3c2bd; } button.b-ok { color: var(--ok); border-color: #b9e2c8; }
+  button.b-warn { color: var(--warn); border-color: #f0d6a8; }
+  button.on { background: var(--warnbg); }
+  aside { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px;
+          max-height: calc(100vh - 210px); overflow: auto; }
+  aside h2 { font-size: 15px; margin: 0 0 8px; }
+  .ev { font-size: 13px; padding: 6px 8px; border-radius: 6px; margin-bottom: 4px; display: flex; gap: 8px; }
+  .ev .t { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+  .ev.ok { background: var(--okbg); } .ev.bad { background: var(--badbg); } .ev.warn { background: var(--warnbg); }
+  .ev.nego { background: var(--negobg); } .ev.cmd { background: var(--accbg); }
+  .help { font-size: 12.5px; color: var(--muted); margin-top: 10px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>SmartFactory Fog : ligne de 3 machines</h1>
+    <div class="sub">Objectif 120 pièces/min (40 par machine) · mis à jour chaque seconde</div>
+  </div>
+  <span id="conn" class="conn s-gray">connexion...</span>
+</header>
+<main>
+  <section class="kpis">
+    <div class="kpi"><div class="lbl">Production de la ligne</div><div class="val" id="k-rate">-</div></div>
+    <div class="kpi"><div class="lbl">Sans collaboration</div><div class="val" id="k-base">-</div></div>
+    <div class="kpi"><div class="lbl">Pièces sauvées / min</div><div class="val" id="k-saved">-</div></div>
+    <div class="kpi"><div class="lbl">Chef (arbitre)</div><div class="val" id="k-leader">-</div></div>
+    <div class="kpi"><div class="lbl">Messages MQTT / s</div><div class="val" id="k-msg">-</div></div>
+  </section>
+  <section class="machines" id="machines"></section>
+  <aside>
+    <h2>Journal de la collaboration</h2>
+    <div id="events"></div>
+  </aside>
+</main>
+<script>
+const PCS = {A: "PC Adam", B: "PC Maissa", C: "PC Ons"};
+const STATE_CLS = {NORMAL: "s-ok", ATTENTION: "s-warn", VIGILANCE: "s-warn", RALENTI: "s-warn", PANNE: "s-bad", DEAD: "s-bad"};
+const MAX = 54;
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function fmt(v, d = 1) { return (v === null || v === undefined) ? "-" : Number(v).toFixed(d); }
+
+async function cmd(action, machine, on) {
+  await fetch("/api/cmd", {method: "POST", headers: {"Content-Type": "application/json"},
+                           body: JSON.stringify({action, machine, on})});
+  refresh();
+}
+
+function buildCard(m) {
+  const c = el("div", "card"); c.id = "card-" + m;
+  c.innerHTML = `
+    <div class="top"><span class="name">Machine ${m}</span><span class="pc">${PCS[m]}</span></div>
+    <div class="row" data-k="pills"></div>
+    <div class="rate"><div class="num" data-k="rate">-</div>
+      <div class="bar"><i data-k="bar"></i><span class="mark" style="left:${40 / MAX * 100}%"></span></div>
+      <div class="scale"><span>0</span><span>objectif 40</span><span>max 54</span></div></div>
+    <table>
+      <tr><td>Vibration (seuil 7,0)</td><td data-k="vib">-</td></tr>
+      <tr><td>Température</td><td data-k="temp">-</td></tr>
+      <tr><td>Énergie</td><td data-k="energy">-</td></tr>
+      <tr><td>Part du plan</td><td data-k="work">-</td></tr>
+      <tr><td>Dernier battement du noeud</td><td data-k="hb">-</td></tr>
+    </table>
+    <div class="btns">
+      <button class="b-bad" data-a="panne">Panne</button>
+      <button class="b-ok" data-a="reparer">Réparer</button>
+      <button class="b-warn" data-a="defaut">Défaut (usure)</button>
+      <button data-a="presence">Opérateur : non</button>
+    </div>`;
+  c.querySelectorAll("button").forEach(b => b.onclick = () => {
+    const a = b.dataset.a;
+    if (a === "presence") cmd("presence", m, !b.classList.contains("on"));
+    else cmd(a, m);
+  });
+  return c;
+}
+
+function pill(text, cls) { return el("span", "pill " + cls, text); }
+
+function render(s) {
+  const conn = document.getElementById("conn");
+  conn.textContent = s.connected ? "broker connecté" : "broker déconnecté";
+  conn.className = "conn " + (s.connected ? "s-ok" : "s-bad");
+
+  const k = (s.line && s.line.kpi) || {};
+  document.getElementById("k-rate").innerHTML = `${fmt(k.rate, 0)} <small>/ 120</small>`;
+  document.getElementById("k-base").textContent = fmt(k.baseline_rate, 0);
+  document.getElementById("k-saved").textContent = k.pieces_saved_per_min !== undefined ? "+" + fmt(k.pieces_saved_per_min, 0) : "-";
+  document.getElementById("k-leader").textContent = (s.line && s.line.leader) || "-";
+  document.getElementById("k-msg").textContent = fmt(s.msg_per_s, 1);
+
+  const box = document.getElementById("machines");
+  const work = (s.line && s.line.work) || {};
+  for (const m of ["A", "B", "C"]) {
+    let c = document.getElementById("card-" + m);
+    if (!c) { c = buildCard(m); box.appendChild(c); }
+    const d = s.machines[m];
+    const q = key => c.querySelector(`[data-k="${key}"]`);
+    c.classList.toggle("dead", !d.node_alive && !d.machine_alive);
+
+    const pills = q("pills"); pills.replaceChildren();
+    pills.append(pill(d.status || "inconnu", STATE_CLS[d.status] || "s-gray"));
+    pills.append(pill(d.node_alive ? "noeud vivant" : "noeud mort", d.node_alive ? "s-ok" : "s-bad"));
+    pills.append(pill(d.machine_alive ? "machine en ligne" : "machine hors ligne", d.machine_alive ? "s-ok" : "s-bad"));
+    if (d.owner && d.owner !== m) pills.append(pill("adoptée par " + d.owner, "s-acc"));
+    if (d.present) pills.append(pill("opérateur présent", "s-warn"));
+
+    const stale = d.rate_age === null || d.rate_age > 5;
+    q("rate").innerHTML = `${fmt(d.rate, 1)} <small>pièces/min${stale ? " (pas d'ordre récent)" : ""}</small>`;
+    q("bar").style.width = Math.min(100, (d.rate || 0) / MAX * 100) + "%";
+    const v = q("vib"); v.textContent = fmt(d.vibration, 2) + " mm/s"; v.classList.toggle("hot", (d.vibration || 0) >= 5);
+    q("temp").textContent = fmt(d.temperature, 1) + " °C";
+    q("energy").textContent = fmt(d.energy, 2);
+    q("work").textContent = work[m] !== undefined ? fmt(work[m], 1) : "-";
+    q("hb").textContent = d.heartbeat_age === null ? "aucun (noeud absent)" : `il y a ${fmt(d.heartbeat_age, 1)} s`;
+    const pb = c.querySelector('button[data-a="presence"]');
+    pb.classList.toggle("on", d.presence_forced);
+    pb.textContent = d.presence_forced ? "Opérateur : OUI (retirer)" : "Opérateur : non";
+  }
+
+  const ev = document.getElementById("events"); ev.replaceChildren();
+  for (const e of s.events) {
+    const row = el("div", "ev " + e.kind);
+    row.append(el("span", "t", e.t), el("span", "", e.text));
+    ev.append(row);
+  }
+}
+
+async function refresh() {
+  try { render(await (await fetch("/api/state")).json()); }
+  catch (e) { const c = document.getElementById("conn"); c.textContent = "tableau de bord arrêté"; c.className = "conn s-bad"; }
+}
+refresh(); setInterval(refresh, 1000);
+</script>
+</body>
+</html>

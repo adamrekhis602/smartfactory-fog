@@ -1,0 +1,17 @@
+# --- Genere sur chaque PC, ne jamais pousser ---
+# Environnement virtuel Python (recree par 1_installer.bat)
+.venv/
+venv/
+# Caches Python / pytest
+__pycache__/
+*.py[cod]
+.pytest_cache/
+# Fichiers systeme / editeur
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+# Logs Mosquitto eventuels
+*.log
+# ATTENTION : config.bat, les .bat, les .pdf et mosquitto.conf DOIVENT etre pousses.
