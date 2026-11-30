@@ -102,6 +102,33 @@ def _log_changes(core, logger, known_alive, known_states, known_owners, previous
     return previous_leader
 
 
+def _log_order(core, logger, known: dict[str, Any]) -> None:
+    """Journalise une nouvelle commande, les nouveaux quotas et la fin de commande."""
+    order = core.order
+    order_id = order["id"] if order is not None else None
+    if order_id != known.get("order"):
+        known.clear()
+        known["order"] = order_id
+        if order is not None:
+            logger.info("order started id=%s total=%d", _ascii(order_id), order["total"])
+    if order is None:
+        return
+    quotas = {station: core.quota_for(station) for station in core.nodes}
+    if quotas != known.get("quotas"):
+        produced = core.produced_counts()
+        logger.info(
+            "order quotas id=%s %s transferred_total=%d",
+            _ascii(order_id),
+            " ".join(f"{s}={produced[s]}/{quotas[s]}" for s in core.nodes),
+            core.transferred_total,
+        )
+        known["quotas"] = quotas
+    done = sum(core.produced_counts().values()) >= order["total"]
+    if done and not known.get("done"):
+        logger.info("order finished id=%s total=%d", _ascii(order_id), order["total"])
+    known["done"] = done
+
+
 def _log_offload(logger, topic: str, payload: dict[str, Any], direction: str) -> None:
     if topic.endswith("/request"):
         logger.info(
@@ -148,6 +175,7 @@ def _environment(argv: list[str] | None = None) -> dict[str, Any]:
         "line_target": float(os.getenv("LINE_TARGET", "120")),
         "collaboration": os.getenv("COLLABORATION", "on").strip().lower(),
         "tool_wear": float(os.getenv("TOOL_WEAR", "0")),
+        "order_per_machine": int(os.getenv("ORDER_PER_MACHINE", "100")),
     }
 
 
@@ -156,13 +184,15 @@ def run() -> int:
     logger = _logger(settings["node_id"])
     peers = ",".join(node for node in settings["nodes"] if node != settings["node_id"])
     logger.info(
-        "startup config peers=%s mqtt=%s:%s target=%.1f collaboration=%s tool_wear=%.2f",
+        "startup config peers=%s mqtt=%s:%s target=%.1f collaboration=%s tool_wear=%.2f"
+        " order_per_machine=%d",
         peers or "none",
         _ascii(settings["host"]),
         settings["port"],
         settings["line_target"],
         _ascii(settings["collaboration"]),
         settings["tool_wear"],
+        settings["order_per_machine"],
     )
     incoming: queue.Queue[Any] = queue.Queue()
     instance_id = uuid.uuid4().hex
@@ -184,6 +214,7 @@ def run() -> int:
         tool_wear=settings["tool_wear"],
         line_target=settings["line_target"],
         grace_period=4.0,
+        order_per_machine=settings["order_per_machine"],
     )
     core.pause_for_disconnect()
     codec = Codec()
@@ -210,6 +241,7 @@ def run() -> int:
     known_states = {station: controller.state for station, controller in core.controllers.items()}
     known_owners = {station: core.ownership(station) for station in settings["nodes"]}
     previous_leader = None
+    known_order: dict[str, Any] = {}
     core.tick()
     previous_leader = _log_changes(
         core,
@@ -302,6 +334,7 @@ def run() -> int:
                 known_owners,
                 previous_leader,
             )
+            _log_order(core, logger, known_order)
             if now >= next_heartbeat:
                 bus.publish(
                     f"fog/heartbeat/{settings['node_id']}",
@@ -330,11 +363,23 @@ def run() -> int:
             if now >= next_status:
                 line_rate = sum(core.applied_assignments.values())
                 stations = ",".join(core.my_stations()) or "none"
+                order = core.order
+                progress = "none"
+                if order is not None:
+                    produced = core.produced_counts()
+                    progress = (
+                        f"{sum(produced.values())}/{order['total']} ("
+                        + " ".join(
+                            f"{s}={produced[s]}/{core.quota_for(s)}" for s in core.nodes
+                        )
+                        + ")"
+                    )
                 logger.info(
-                    "status leader=%s my_stations=%s line_rate=%.1f",
+                    "status leader=%s my_stations=%s line_rate=%.1f order=%s",
                     current_leader or "none",
                     stations,
                     line_rate,
+                    _ascii(progress),
                 )
                 next_status = now + 10.0
     finally:

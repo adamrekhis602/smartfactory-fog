@@ -214,7 +214,8 @@ class MqttBus:
 
     def republish_retained(self) -> None:
         for topic, (payload, qos) in self._retained_cache.items():
-            if topic == "fog/line/plan":
+            if topic in {"fog/line/plan", "fog/line/order", "fog/line/quotas"}:
+                # Ne jamais republier une vieille version : la plus récente est sur le broker.
                 continue
             self.client.publish(topic, payload, qos=qos, retain=True)
         for topic, (payload, qos) in self._actuator_cache.items():

@@ -111,9 +111,13 @@ stages. Work is shared by moving pieces between machines.
   development is on one PC.
 - Reduce network load by reporting state on change and using a slow refresh instead of publishing every second.
   Measure messages per second before and after.
-- Each machine has a work order (pieces assigned) and publishes its produced counter. If a machine dies, peers take its
-  last known counter and redistribute the remainder through offloading. This design must be confirmed with the
-  supervisor before implementation.
+- Work order (implemented): the line has an order (`fog/line/order`, retained; default `ORDER_PER_MACHINE=100` x 3,
+  created by the leader if none exists, or by the dashboard "Nouvelle commande"). Each machine-sim counts its pieces and
+  publishes `usine/{M}/production {order, produced, limit}` (retained, restored on restart). The leader publishes
+  `fog/line/quotas` (retained): quota = produced + share of the remainder, split by `line_plan` rate. Recomputed when a
+  machine's sensor state or online flag changes (not when only its fog node dies), and rebalanced when a machine finishes
+  early. Actuators carry `order` + `limit`; the machine stops at its quota. `COLLABORATION=off` keeps the even split.
+  Pure logic in `fog-node/order.py`, tests in `tests/test_order.py`.
 
 ### Confirmed runtime fixes
 
@@ -149,7 +153,8 @@ stages. Work is shared by moving pieces between machines.
 
 ## Roadmap
 - [x] Step 1: pure logic + 17 tests (`fog-node/{rules,predictor,plan,election}.py`)
-- [ ] Step 2: node runtime (MQTT loop, heartbeat+LWT, adoption, metrics) + machine simulator
+- [x] Step 2: node runtime (MQTT loop, heartbeat+LWT, adoption, metrics) + machine simulator
+- [x] Work order: piece counters, quotas, redistribution of a stopped machine's remainder
 - [ ] Step 3: cloud-api (/ingest, /decide), offline buffer, Fog/Cloud comparison
 - [ ] Step 4: docker-compose, Prometheus, Grafana provisioning, CI/CD, demo script
 - Bonus: web digital twin (MQTT over WebSocket), SQLite buffer, consensus on presence, Raspberry Pi.

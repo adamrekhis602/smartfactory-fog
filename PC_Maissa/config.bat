@@ -9,5 +9,8 @@ set "MQTT_PORT=1883"
 set "MQTT_KEEPALIVE=5"
 rem on = les noeuds collaborent ; off = chaque noeud seul (pour comparer)
 set "COLLABORATION=on"
+rem Ordre de fabrication : pieces par machine de la commande lancee au demarrage
+rem (3 x 100 = 300 pieces). Meme valeur sur les 3 PC. Nouvelle commande : tableau de bord.
+set "ORDER_PER_MACHINE=100"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"

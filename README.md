@@ -37,7 +37,10 @@ noeud B  ──┘   via Tailscale │      :1883        │  via Tailscale└�
 | Sujet | De → vers | Rôle |
 |---|---|---|
 | `usine/X/vibration`, `temperature`, `energy`, `presence` | machine → noeud | mesures |
-| `fog/X/actuators` (chaque seconde) | noeud → machine | cadence à suivre ; sans ordre pendant 5 s, la machine passe seule à 15 (sécurité) |
+| `fog/X/actuators` (chaque seconde) | noeud → machine | cadence à suivre + quota de pièces ; sans ordre pendant 5 s, la machine passe seule à 15 (sécurité) |
+| `usine/X/production` (retenu) | machine → tous | compteur de pièces faites pour la commande en cours |
+| `fog/line/order` (retenu) | chef ou tableau de bord → tous | commande en cours : identifiant + nombre total de pièces |
+| `fog/line/quotas` (retenu) | chef → tous | quota de pièces de chaque machine, recalculé quand une machine s'arrête ou repart |
 | `fog/heartbeat/X` (toutes les 2 s) | noeud → tous | « je suis vivant » ; message de décès (LWT) si la connexion tombe |
 | `fog/line/plan` | chef → tous | répartition de la charge |
 | `fog/offload/request`, `offer`, `award` | noeuds | négociation d'aide |
@@ -48,6 +51,29 @@ noeud B  ──┘   via Tailscale │      :1883        │  via Tailscale└�
   utilisée (testé avec ±5 min de décalage).
 - **Chef** = plus petit id vivant ; il arbitre seulement, la sécurité reste locale.
 - **Adoption** : si un noeud meurt, le suivant dans l'anneau A→B→C→A pilote sa machine.
+
+## Ordre de fabrication (compteur de pièces)
+
+La ligne travaille sur une **commande** : par défaut 300 pièces (`ORDER_PER_MACHINE=100` dans
+`config.bat`, même valeur sur les 3 PC), soit un quota de départ de 100 par machine.
+
+- **Chaque machine compte ses pièces** : à 40 pièces/min, une pièce toutes les 1,5 s. Elle publie
+  son compteur sur `usine/X/production` (message retenu : le dernier compteur reste sur le broker,
+  même si la machine ou son noeud meurt). Une machine relancée reprend son compteur.
+- **Quota = pièces déjà faites + part de ce qui reste.** Quand une machine s'arrête (panne ou
+  machine hors ligne), le chef redistribue son reste aux machines qui tournent, au prorata de leur
+  cadence. Exemple : 40 chacune, B tombe en panne après 20 pièces → ses 20 pièces restantes vont à
+  A (+10) et C (+10). Quand B est réparée, elle reprend une part de ce qui reste.
+- **Noeud mort, machine qui tourne** : rien n'est redistribué ; le noeud voisin adopte la machine,
+  qui continue sa part.
+- **Fin de part** : une machine qui atteint son quota s'arrête (cadence 0). Si une autre est en
+  retard, le chef rééquilibre le reste. Quand le total est atteint, la commande est terminée.
+- **Sans collaboration** (`COLLABORATION=off`) : chaque machine garde sa part fixe ; les pièces
+  d'une machine en panne ne sont faites par personne. C'est la ligne de référence pour comparer.
+- **Nouvelle commande** : bouton du tableau de bord (quantité au choix). Au démarrage, s'il n'y a
+  aucune commande sur le broker, le chef en crée une automatiquement. Une commande terminée reste
+  affichée « terminée » (cadence 0) jusqu'à la suivante.
+- Le calcul est une fonction pure (`fog-node/order.py`), testée dans `tests/test_order.py`.
 
 ## Démarrage le jour J
 
@@ -68,19 +94,39 @@ chaque dossier.
 | Opérateur près de B | B ralentit tout de suite ; 120 avec collaboration (95 sans) |
 | Noeud A arrêté | B devient chef et adopte la machine A : toujours 120 ; A relancé reprend sa machine |
 
+Vérifié en simulation locale (3 noeuds + 3 machines + Mosquitto sur un seul PC, commande de 120) :
+
+| Scénario | Résultat |
+|---|---|
+| Panne de B après 9 pièces | ses 31 pièces restantes vont à A (+16) et C (+15) |
+| Réparation de B | B reprend 24 pièces du reste ; commande de 120 terminée |
+| Noeud C arrêté (machine C en marche) | A adopte la machine C, aucun quota ne change |
+| Machine A arrêtée puis relancée | son reste passe à B et C ; relancée, elle reprend son compteur (30) et une part du reste |
+
 ## Tableau de bord
 
 `8_tableau_de_bord.bat` ouvre une page web : production de la ligne, chef, messages MQTT/s, état de
-chaque machine, journal de la négociation, et boutons Panne / Réparer / Défaut / Opérateur. C'est un
-simple client MQTT en plus, sans changement dans les noeuds.
+chaque machine, journal de la négociation, et boutons Panne / Réparer / Défaut / Opérateur. Le bloc
+**Ordre de fabrication** montre les pièces faites / le total, le reste, la durée, les pièces reprises
+par d'autres machines et le bouton **Nouvelle commande** ; chaque machine affiche « faites / quota ».
+C'est un simple client MQTT en plus, sans changement dans les noeuds.
 
 ![Tableau de bord](docs/tableau_de_bord.png)
 
+## Garder les 3 dossiers identiques
+
+Le code est le même dans les 3 dossiers PC. Après une modification faite dans un dossier :
+
+    python synchroniser_pc.py --depuis PC_Ons   # copie le code vers PC_Adam et PC_Maissa
+    python synchroniser_pc.py --verifier        # vérifie que les 3 dossiers sont identiques
+
+`config.bat`, `README.md`, les guides PDF et les scripts du broker (PC d'Adam) ne sont jamais copiés.
+
 ## Tests
 
-Dans n'importe quel dossier PC (après `1_installer.bat`) : `2_tester.bat` → 76 passed, 2 skipped.
+Dans n'importe quel dossier PC (après `1_installer.bat`) : `2_tester.bat` → 93 passed, 2 skipped.
 Avec le broker lancé (PC d'Adam) : `$env:MQTT_TEST_HOST = "localhost"` puis
-`.\.venv\Scripts\python.exe -m pytest -q tests` → 78 passed.
+`.\.venv\Scripts\python.exe -m pytest -q tests` → 95 passed.
 
 ## État du projet
 
@@ -88,7 +134,7 @@ Avec le broker lancé (PC d'Adam) : `$env:MQTT_TEST_HOST = "localhost"` puis
 - [x] Exécution des noeuds (MQTT, boucle) + simulateur de machine
 - [x] Déploiement réel sur 3 PC reliés par Tailscale, broker partagé, horloges non synchronisées
 - [x] Tableau de bord web
-- [ ] Remarque 1 : bon de travail + compteur de pièces dans le battement (en attente de précision)
+- [x] Remarque 1 : ordre de fabrication, compteur de pièces par machine, redistribution du reste
 - [ ] Remarque 3 : publier sur changement, profils `legacy` / `economy`, mesure des messages/s
 - [ ] Cloud-api, buffer offline, comparatif Fog/Cloud ; docker-compose, Prometheus, Grafana, CI/CD
 

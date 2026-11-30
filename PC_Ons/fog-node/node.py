@@ -14,6 +14,15 @@ from typing import Any, Dict, Iterable, List
 from bus import Bus
 from election import elect_leader, my_stations, station_owner
 from offload import allocate_offers, node_margin
+from order import (
+    OFFLINE,
+    assign_quotas,
+    even_quotas,
+    quota_weights,
+    remaining_by_machine,
+    rescued_pieces,
+    transferred_pieces,
+)
 from plan import CAPACITY, baseline_rate, effective_states, line_plan
 from station import StationController
 
@@ -108,6 +117,7 @@ class NodeCore:
     PLAN_INTERVAL = 5.0
     ACTUATOR_REFRESH = 1.0
     LINE_TARGET = 120.0
+    QUOTA_REBALANCE_INTERVAL = 3.0
 
     def __init__(
         self,
@@ -122,6 +132,7 @@ class NodeCore:
         line_target: float = 120.0,
         instance_id: str | None = None,
         grace_period: float = 0.0,
+        order_per_machine: int = 0,
     ):
         self.node_id = node_id
         self.instance_id = instance_id or uuid.uuid4().hex
@@ -179,14 +190,28 @@ class NodeCore:
         self.applied_assignments: Dict[str, float] = {
             station: self.share for station in self.nodes
         }
-        self._last_actuator_commands: Dict[str, tuple[float, str, str | None]] = {}
+        self._last_actuator_commands: Dict[str, tuple[Any, ...]] = {}
         self._last_actuator_publish_ts: Dict[str, float] = {}
         self._last_state_status: Dict[str, str] = {}
         self._message_arrived_at: float | None = None
+        # Ordre de fabrication. order_per_machine > 0 : le chef crée une commande s'il n'en
+        # trouve aucune sur le broker (0 = pas de commande automatique, comportement d'origine).
+        self.order_per_machine = max(int(order_per_machine), 0)
+        self.order: Dict[str, Any] | None = None
+        self._counters: Dict[str, tuple[str, int]] = {}
+        self.machine_online: Dict[str, bool] = {}
+        self.quotas: Dict[str, int] | None = None
+        self._quota_basis: tuple[tuple[str, str], ...] | None = None
+        self._last_quota_publish_ts: float | None = None
+        self.transferred_total = 0
         self.bus.subscribe("fog/line/plan", self._on_plan_message)
+        self.bus.subscribe("fog/line/order", self._on_order_message)
+        self.bus.subscribe("fog/line/quotas", self._on_quotas_message)
         for station in self.nodes:
             self.bus.subscribe(f"fog/{station}/state", self._on_station_state_message)
             self.bus.subscribe(f"usine/{station}/cmd", self._on_machine_command)
+            self.bus.subscribe(f"usine/{station}/production", self._on_production_message)
+            self.bus.subscribe(f"usine/{station}/alive", self._on_machine_alive_message)
         self.bus.subscribe("fog/offload/request", self._on_offload_request)
         self.bus.subscribe("fog/offload/offer", self._on_offload_offer)
         self.bus.subscribe("fog/offload/award", self._on_offload_award)
@@ -271,6 +296,8 @@ class NodeCore:
         self._refresh_offload_request()
         self._refresh_negotiation_fallbacks()
         self._process_negotiation_deadline()
+        self._create_order_if_needed()
+        self._maybe_publish_quotas()
         self._enforce_plan()
         self._maybe_publish_plan()
         if isinstance(event, (Presence, SensorReading)):
@@ -301,9 +328,223 @@ class NodeCore:
             controller.tick()
         self._refresh_view()
         self._refresh_offload_request()
+        self._create_order_if_needed()
+        self._maybe_publish_quotas()
         self.process_timers()
         self._maybe_publish_plan()
         self._publish_own_state()
+
+    # ----- Ordre de fabrication -------------------------------------------------------
+
+    def produced_for(self, station: str) -> int:
+        """Pièces déjà faites par une machine pour la commande en cours (0 si inconnu)."""
+        counter = self._counters.get(station)
+        if self.order is None or counter is None or counter[0] != self.order["id"]:
+            return 0
+        return counter[1]
+
+    def produced_counts(self) -> Dict[str, int]:
+        return {station: self.produced_for(station) for station in self.nodes}
+
+    def quota_for(self, station: str) -> int | None:
+        """Quota de la machine : celui publié par le chef, sinon la part égale de départ.
+
+        Sans collaboration, on garde toujours la part égale : les pièces d'une machine en
+        panne ne sont reprises par personne (c'est la ligne de référence).
+        """
+        if self.order is None:
+            return None
+        if self.collaboration and self.quotas is not None and station in self.quotas:
+            return self.quotas[station]
+        return even_quotas(self.order["total"], self.nodes)[station]
+
+    def _quota_states(self) -> Dict[str, str]:
+        """État de chaque MACHINE pour la répartition des pièces.
+
+        On utilise les capteurs (contrôleurs tenus à jour pour tous les postes), pas la
+        vie du noeud : si un noeud meurt mais que sa machine tourne, elle garde ses pièces.
+        """
+        return {
+            station: (
+                OFFLINE
+                if self.machine_online.get(station) is False
+                else self.controllers[station].state
+            )
+            for station in self.nodes
+        }
+
+    def _reset_order(self, order_id: str, total: int) -> None:
+        self.order = {"id": order_id, "total": int(total)}
+        self.quotas = None
+        self._quota_basis = None
+        self._last_quota_publish_ts = None
+        self.transferred_total = 0
+
+    def _on_order_message(self, _topic: str, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        try:
+            order_id = str(payload["id"])
+            total = int(float(payload["total"]))
+        except (KeyError, TypeError, ValueError):
+            return
+        if not order_id or total <= 0:
+            return
+        if self.order is not None and self.order["id"] == order_id:
+            return
+        self._reset_order(order_id, total)
+        self._maybe_publish_quotas()
+        self._enforce_plan()
+
+    def _on_production_message(self, topic: str, payload: Any) -> None:
+        if not isinstance(payload, dict) or payload.get("order") is None:
+            return
+        try:
+            order_id = str(payload["order"])
+            produced = max(int(float(payload["produced"])), 0)
+        except (KeyError, TypeError, ValueError):
+            return
+        station = topic.split("/")[1]
+        previous = self._counters.get(station)
+        if previous is not None and previous[0] == order_id:
+            produced = max(previous[1], produced)
+            if produced == previous[1]:
+                return
+        self._counters[station] = (order_id, produced)
+        self._maybe_publish_quotas()
+        self._enforce_plan()
+
+    def _on_machine_alive_message(self, topic: str, payload: Any) -> None:
+        if not isinstance(payload, dict) or not isinstance(payload.get("alive"), bool):
+            return
+        station = topic.split("/")[1]
+        if self.machine_online.get(station) == payload["alive"]:
+            return
+        self.machine_online[station] = payload["alive"]
+        self._maybe_publish_quotas()
+        self._enforce_plan()
+
+    def _on_quotas_message(self, _topic: str, payload: Any) -> None:
+        if not self.collaboration or self.order is None or not isinstance(payload, dict):
+            return
+        if str(payload.get("order")) != self.order["id"]:
+            return
+        raw = payload.get("quotas")
+        if not isinstance(raw, dict):
+            return
+        try:
+            quotas = {station: max(int(float(raw[station])), 0) for station in self.nodes}
+            transferred = int(float(payload.get("transferred", 0)))
+        except (KeyError, TypeError, ValueError):
+            return
+        basis = payload.get("basis")
+        self.quotas = quotas
+        self.transferred_total = transferred
+        self._quota_basis = (
+            tuple(sorted((str(k), str(v)) for k, v in basis.items()))
+            if isinstance(basis, dict)
+            else None
+        )
+        self._enforce_plan()
+
+    def _create_order_if_needed(self) -> None:
+        """Le chef lance une commande par défaut s'il n'y en a aucune sur le broker."""
+        if (
+            self.order is not None
+            or self.order_per_machine <= 0
+            or self.grace_active
+            or self._offline
+            or self._leader != self.node_id
+        ):
+            return
+        order_id = f"CMD-{uuid.uuid4().hex[:6].upper()}"
+        total = self.order_per_machine * len(self.nodes)
+        self._reset_order(order_id, total)
+        self.bus.publish(
+            "fog/line/order",
+            {
+                "id": order_id,
+                "total": total,
+                "per_machine": self.order_per_machine,
+                "created_by": self.node_id,
+                "ts": self.clock.now,
+            },
+            retain=True,
+            source=self.node_id,
+        )
+
+    def _maybe_publish_quotas(self) -> None:
+        """Chef seulement : (re)calcule les quotas quand l'état des machines change.
+
+        - nouvelle commande -> quotas de départ ;
+        - une machine s'arrête ou repart -> son reste est redistribué ;
+        - une machine a fini alors que d'autres ont encore du travail -> équilibrage.
+        """
+        if (
+            self.order is None
+            or self.grace_active
+            or not self.collaboration
+            or self._offline
+            or self._leader != self.node_id
+        ):
+            return
+        states = self._quota_states()
+        basis = tuple(sorted(states.items()))
+        produced = self.produced_counts()
+        now = self.clock.now
+        if self.quotas is None:
+            reason = "commande"
+        elif basis != self._quota_basis:
+            reason = "redistribution"
+        else:
+            remaining = remaining_by_machine(self.quotas, produced)
+            finished = [
+                station
+                for station in self.nodes
+                if CAPACITY.get(states[station], 0.0) > 0.0 and remaining[station] <= 0
+            ]
+            others = sum(remaining[s] for s in self.nodes if s not in finished)
+            recent = (
+                self._last_quota_publish_ts is not None
+                and now - self._last_quota_publish_ts < self.QUOTA_REBALANCE_INTERVAL
+            )
+            if not finished or others < 2 or recent:
+                return
+            reason = "equilibrage"
+
+        quotas = assign_quotas(
+            self.order["total"],
+            produced,
+            quota_weights(states, self.line_target),
+        )
+        moved = transferred_pieces(self.quotas, quotas) if self.quotas is not None else 0
+        rescued = (
+            rescued_pieces(self.quotas, quotas, states) if self.quotas is not None else 0
+        )
+        self._quota_basis = basis
+        self._last_quota_publish_ts = now
+        if self.quotas is not None and quotas == self.quotas:
+            return
+        self.quotas = quotas
+        self.transferred_total += rescued  # pièces sauvées d'une machine arrêtée
+        self.messages_by_type["quotas"] = self.messages_by_type.get("quotas", 0) + 1
+        self.bus.publish(
+            "fog/line/quotas",
+            {
+                "order": self.order["id"],
+                "total": self.order["total"],
+                "leader": self.node_id,
+                "quotas": dict(quotas),
+                "produced": dict(produced),
+                "basis": dict(states),
+                "reason": reason,
+                "moved": moved,
+                "transferred": self.transferred_total,
+                "ts": now,
+            },
+            retain=True,
+            source=self.node_id,
+        )
 
     def _apply_sensor(self, event: SensorReading) -> None:
         controller = self.controllers[event.station]
@@ -475,16 +716,20 @@ class NodeCore:
             self.tool_wear,
             share=self.share,
         )
-        committed = sum(
-            awards.get(self.node_id, 0.0)
-            for request_id, awards in self._awards_by_request.items()
-            if (
-                self._latest_request_by_node.get(
-                    self._requests_seen.get(request_id, {}).get("from", "")
-                )
-                == request_id
-            )
-        )
+        # Aide déjà promise : seulement aux machines qui en ont ENCORE besoin. Une machine
+        # réparée ne renvoie pas de demande ; sans ce filtre, l'aide promise restait
+        # bloquée et ce noeud offrait 0 pièce aux pannes suivantes.
+        states = self._state_snapshot()
+        committed = 0.0
+        for request_id, awards in self._awards_by_request.items():
+            requester = self._requests_seen.get(request_id, {}).get("from", "")
+            if self._latest_request_by_node.get(requester) != request_id:
+                continue
+            if request_id == request["id"] or requester not in states:
+                continue
+            if self.share - CAPACITY.get(states[requester], 0.0) <= 0.0:
+                continue
+            committed += awards.get(self.node_id, 0.0)
         offer = {
             "req": request["id"],
             "from": self.node_id,
@@ -728,11 +973,15 @@ class NodeCore:
                 max(float(assignments.get(station, 0.0)), 0.0),
                 CAPACITY[state],
             )
+            quota = self.quota_for(station)
+            if quota is not None and self.produced_for(station) >= quota:
+                command = 0.0  # quota atteint : la machine a fini sa part de la commande
             self.applied_assignments[station] = command
             owner = self.ownership(station)
             if owner != self.node_id:
                 continue
-            signature = (command, state, owner)
+            order_id = self.order["id"] if self.order is not None else None
+            signature = (command, state, owner, order_id, quota)
             previous_publish = self._last_actuator_publish_ts.get(station)
             if (
                 self._last_actuator_commands.get(station) == signature
@@ -747,6 +996,8 @@ class NodeCore:
                     "owner": owner,
                     "state": state,
                     "target": command,
+                    "order": order_id,
+                    "limit": quota,
                     "ts": self.clock.now,
                 },
                 source=self.node_id,

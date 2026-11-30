@@ -698,3 +698,25 @@ def test_award_above_local_capacity_is_clamped():
     nodes["B"].tick()
 
     assert nodes["B"].applied_assignments["B"] == CAPACITY["RALENTI"]
+
+
+def test_help_given_to_a_repaired_machine_is_released_for_the_next_request():
+    # Panne de A : B et C l'aident (+14 chacune). A est réparée, puis B a besoin d'aide :
+    # C doit à nouveau offrir ses 14 pièces au lieu de les croire encore promises à A.
+    clock, bus, nodes = _offload_cluster()
+    nodes["A"].handle_event(SensorReading("A", "A", "vibration", 8.0, 0.0))
+    _settle_awards(clock, nodes)
+    assert bus.last_message("fog/offload/award")["awards"] == {"B": 14.0, "C": 14.0}
+
+    nodes["A"].handle_event(SensorReading("A", "A", "vibration", 2.0, 0.0))  # réparée
+    _settle_awards(clock, nodes)
+    nodes["B"].handle_event(Presence("B", "B", True, 0.0))
+    _settle_awards(clock, nodes)
+
+    offers = [
+        entry["payload"]
+        for entry in bus.log
+        if entry["topic"] == "fog/offload/offer" and entry["payload"]["req"].startswith("B-")
+    ]
+    assert {offer["from"]: offer["pieces"] for offer in offers} == {"A": 14.0, "C": 14.0}
+    assert nodes["B"].applied_assignments == {"A": 54.0, "B": 15.0, "C": 51.0}

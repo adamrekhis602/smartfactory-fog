@@ -17,6 +17,7 @@ def test_environment_reads_runtime_values_and_keeps_station_order(monkeypatch):
     monkeypatch.setenv("COLLABORATION", "off")
     monkeypatch.setenv("TOOL_WEAR", "2.5")
     monkeypatch.setenv("MQTT_KEEPALIVE", "7")
+    monkeypatch.setenv("ORDER_PER_MACHINE", "40")
 
     settings = FOG_MAIN_MODULE._environment()
 
@@ -29,6 +30,7 @@ def test_environment_reads_runtime_values_and_keeps_station_order(monkeypatch):
         "collaboration": "off",
         "tool_wear": 2.5,
         "keepalive": 7,
+        "order_per_machine": 40,
     }
 
 

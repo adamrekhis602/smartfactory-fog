@@ -145,6 +145,30 @@ def run(argv: list[str] | None = None) -> int:
     next_alive = time.monotonic() + 2.0
     next_reading_log = time.monotonic() + 10.0
     watchdog_active = machine._last_actuator_ts is None
+    production_topic = f"usine/{machine_id}/production"
+    published_counter: tuple[str | None, int, int | None] | None = None
+    next_production = time.monotonic() + 5.0
+
+    def publish_production() -> None:
+        nonlocal published_counter, next_production
+        client.publish(
+            production_topic,
+            json.dumps(
+                {
+                    "id": machine_id,
+                    "order": machine.order_id,
+                    "produced": machine.produced,
+                    "limit": machine.limit,
+                    "ts": clock.now,
+                },
+                separators=(",", ":"),
+            ),
+            qos=1,
+            retain=True,
+        )
+        published_counter = (machine.order_id, machine.produced, machine.limit)
+        next_production = time.monotonic() + 5.0
+
     duplicate_instance = False
     if watchdog_active:
         logger.warning("watchdog active no_actuator_command safe_rate=15.0")
@@ -163,6 +187,9 @@ def run(argv: list[str] | None = None) -> int:
                 client.subscribe(f"fog/{machine_id}/actuators", qos=1)
                 alive_topic = f"usine/{machine_id}/alive"
                 client.subscribe(alive_topic, qos=1)
+                # Compteur retenu d'abord : en cas de redémarrage on le reprend avant la commande.
+                client.subscribe(production_topic, qos=1)
+                client.subscribe("fog/line/order", qos=1)
                 client.publish(
                     alive_topic,
                     json.dumps(
@@ -201,6 +228,26 @@ def run(argv: list[str] | None = None) -> int:
                         duplicate_instance = True
                         stop.set()
                     continue
+                if event.topic in ("fog/line/order", production_topic):
+                    try:
+                        message = json.loads(event.payload)
+                        if not isinstance(message, dict):
+                            continue
+                        if event.topic == "fog/line/order":
+                            previous_order = machine.order_id
+                            machine.on_order(str(message["id"]))
+                            if machine.order_id != previous_order:
+                                logger.info(
+                                    "order received id=%s total=%s produced=%d",
+                                    _ascii(machine.order_id),
+                                    _ascii(message.get("total", "?")),
+                                    machine.produced,
+                                )
+                        elif message.get("order") is not None:
+                            machine.restore_counter(str(message["order"]), int(message["produced"]))
+                    except (UnicodeDecodeError, ValueError, TypeError, KeyError):
+                        logger.warning("malformed payload ignored topic=%s", _ascii(event.topic))
+                    continue
                 decoded = codec.decode(event.topic, event.payload)
                 if isinstance(decoded, BusMessage):
                     if event.topic == f"usine/{machine_id}/cmd":
@@ -211,8 +258,9 @@ def run(argv: list[str] | None = None) -> int:
                         machine.on_cmd(decoded.payload)
                     elif event.topic == f"fog/{machine_id}/actuators":
                         logger.info(
-                            "actuator received rate=%.1f",
+                            "actuator received rate=%.1f limit=%s",
                             float(decoded.payload["rate"]),
+                            decoded.payload.get("limit"),
                         )
                         machine.on_actuator(decoded.payload)
                 elif decoded is None:
@@ -243,6 +291,19 @@ def run(argv: list[str] | None = None) -> int:
                         separators=(",", ":"),
                     )
                     client.publish(topic, payload, qos=qos_for_topic(topic), retain=False)
+                counter = (machine.order_id, machine.produced, machine.limit)
+                if counter != published_counter or now >= next_production:
+                    if (
+                        machine.finished
+                        and published_counter is not None
+                        and published_counter[1] < machine.produced
+                    ):
+                        logger.info(
+                            "quota reached order=%s produced=%d",
+                            _ascii(machine.order_id),
+                            machine.produced,
+                        )
+                    publish_production()
                 current_watchdog = (
                     not machine.failed
                     and machine._last_actuator_ts is not None
@@ -256,11 +317,14 @@ def run(argv: list[str] | None = None) -> int:
                 watchdog_active = current_watchdog
                 if now >= next_reading_log:
                     logger.info(
-                        "readings work_rate=%.1f vibration=%.3f temperature=%.2f energy=%.3f",
+                        "readings work_rate=%.1f vibration=%.3f temperature=%.2f energy=%.3f"
+                        " produced=%d/%s",
                         machine.work_rate,
                         readings.vibration,
                         readings.temperature,
                         readings.energy,
+                        machine.produced,
+                        machine.limit if machine.limit is not None else "-",
                     )
                     next_reading_log = now + 10.0
                 next_step = now + 1.0

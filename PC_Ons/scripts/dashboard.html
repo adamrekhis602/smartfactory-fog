@@ -25,6 +25,7 @@
   .kpi .lbl { font-size: 12px; color: var(--muted); }
   .kpi .val { font-size: 26px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
   .kpi .val small { font-size: 14px; color: var(--muted); font-weight: 500; }
+  .kpi .hint { font-size: 11.5px; color: var(--muted); margin-top: 4px; line-height: 1.35; }
   .machines { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
   @media (max-width: 900px) { .machines { grid-template-columns: 1fr; } }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
@@ -37,7 +38,13 @@
   .s-bad { background: var(--badbg); color: var(--bad); } .s-acc { background: var(--accbg); color: var(--acc); }
   .s-gray { background: #eef0f3; color: var(--muted); }
   .row { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0; }
-  .rate { margin: 8px 0 12px; }
+  .who { display: grid; grid-template-columns: 74px 1fr; gap: 6px 8px; align-items: center; margin: 10px 0; }
+  .who .k { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .who .row { margin: 0; }
+  .pill.chef { background: var(--ink); color: #fff; }
+  .rate, .prod { margin: 8px 0 12px; }
+  .prod .num { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .prod .num small { font-size: 13px; color: var(--muted); font-weight: 500; }
   .rate .num { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
   .rate .num small { font-size: 13px; color: var(--muted); font-weight: 500; }
   .bar { height: 10px; background: #eef0f3; border-radius: 99px; overflow: hidden; position: relative; }
@@ -62,6 +69,16 @@
   .ev .t { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
   .ev.ok { background: var(--okbg); } .ev.bad { background: var(--badbg); } .ev.warn { background: var(--warnbg); }
   .ev.nego { background: var(--negobg); } .ev.cmd { background: var(--accbg); }
+  .order { grid-column: 1 / -1; background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+           padding: 14px 16px; display: grid; grid-template-columns: 1fr auto; gap: 8px 18px; align-items: center; }
+  .order h2 { font-size: 15px; margin: 0; }
+  .order .big { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .order .big small { font-size: 14px; color: var(--muted); font-weight: 500; }
+  .order .meta { color: var(--muted); font-size: 13px; }
+  .order .new { display: flex; gap: 6px; align-items: center; }
+  .order input { font: inherit; width: 90px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; }
+  .order .bar { grid-column: 1 / -1; height: 14px; }
+  .bar i.done { background: var(--ok); }
   .help { font-size: 12.5px; color: var(--muted); margin-top: 10px; line-height: 1.5; }
 </style>
 </head>
@@ -75,11 +92,28 @@
 </header>
 <main>
   <section class="kpis">
-    <div class="kpi"><div class="lbl">Production de la ligne</div><div class="val" id="k-rate">-</div></div>
-    <div class="kpi"><div class="lbl">Sans collaboration</div><div class="val" id="k-base">-</div></div>
-    <div class="kpi"><div class="lbl">Pièces sauvées / min</div><div class="val" id="k-saved">-</div></div>
-    <div class="kpi"><div class="lbl">Chef (arbitre)</div><div class="val" id="k-leader">-</div></div>
-    <div class="kpi"><div class="lbl">Messages MQTT / s</div><div class="val" id="k-msg">-</div></div>
+    <div class="kpi"><div class="lbl">Production de la ligne</div><div class="val" id="k-rate">-</div>
+      <div class="hint">pièces/min produites maintenant par les 3 machines (objectif 120)</div></div>
+    <div class="kpi"><div class="lbl">Sans collaboration</div><div class="val" id="k-base">-</div>
+      <div class="hint">pièces/min si chaque machine travaillait seule, sans aider les autres (40 max)</div></div>
+    <div class="kpi"><div class="lbl">Pièces sauvées / min</div><div class="val" id="k-saved">-</div>
+      <div class="hint">gain grâce à l'entraide = production − sans collaboration</div></div>
+    <div class="kpi"><div class="lbl">Chef (arbitre)</div><div class="val" id="k-leader">-</div>
+      <div class="hint" id="k-leader-hint">noeud élu (l'ordinateur), pas la machine : il change si le noeud s'arrête</div></div>
+    <div class="kpi"><div class="lbl">Messages MQTT / s</div><div class="val" id="k-msg">-</div>
+      <div class="hint">trafic réseau échangé entre les PC</div></div>
+  </section>
+  <section class="order">
+    <div>
+      <h2>Ordre de fabrication <span id="o-id" class="meta"></span></h2>
+      <div class="big" id="o-count">-</div>
+      <div class="meta" id="o-meta">Aucune commande pour l'instant.</div>
+    </div>
+    <div class="new">
+      <input id="o-qty" type="number" min="1" max="10000" value="300" aria-label="Quantité">
+      <button id="o-btn" class="b-ok">Nouvelle commande</button>
+    </div>
+    <div class="bar"><i id="o-bar"></i></div>
   </section>
   <section class="machines" id="machines"></section>
   <aside>
@@ -89,6 +123,8 @@
 </main>
 <script>
 const PCS = {A: "PC Adam", B: "PC Maissa", C: "PC Ons"};
+const STATE_TXT = {NORMAL: "normale", ATTENTION: "usure (attention)", VIGILANCE: "vigilance",
+                   RALENTI: "ralentie", PANNE: "en panne", DEAD: "sans noeud"};
 const STATE_CLS = {NORMAL: "s-ok", ATTENTION: "s-warn", VIGILANCE: "s-warn", RALENTI: "s-warn", PANNE: "s-bad", DEAD: "s-bad"};
 const MAX = 54;
 
@@ -100,20 +136,44 @@ function el(tag, cls, text) {
 }
 function fmt(v, d = 1) { return (v === null || v === undefined) ? "-" : Number(v).toFixed(d); }
 
-async function cmd(action, machine, on) {
+async function cmd(action, machine, on, quantity) {
   await fetch("/api/cmd", {method: "POST", headers: {"Content-Type": "application/json"},
-                           body: JSON.stringify({action, machine, on})});
+                           body: JSON.stringify({action, machine, on, quantity})});
   refresh();
+}
+document.getElementById("o-btn").onclick = () => {
+  const qty = parseInt(document.getElementById("o-qty").value, 10);
+  if (qty > 0) cmd("commande", null, null, qty);
+};
+
+function renderOrder(o) {
+  if (!o) return;
+  const pct = o.total ? Math.min(100, o.produced_total / o.total * 100) : 0;
+  document.getElementById("o-id").textContent = o.id;
+  document.getElementById("o-count").innerHTML =
+    `${o.produced_total} <small>/ ${o.total} pièces · reste ${Math.max(o.total - o.produced_total, 0)}</small>`;
+  const when = o.elapsed === null ? (o.finished ? "Commande terminée" : "En cours")
+    : (o.finished ? "Commande terminée en " : "En cours depuis ") + `${fmt(o.elapsed, 0)} s`;
+  document.getElementById("o-meta").textContent =
+    `${when} · pièces reprises par d'autres machines : ${o.transferred}`;
+  const bar = document.getElementById("o-bar");
+  bar.style.width = pct + "%"; bar.classList.toggle("done", o.finished);
 }
 
 function buildCard(m) {
   const c = el("div", "card"); c.id = "card-" + m;
   c.innerHTML = `
     <div class="top"><span class="name">Machine ${m}</span><span class="pc">${PCS[m]}</span></div>
-    <div class="row" data-k="pills"></div>
+    <div class="who">
+      <span class="k">Machine ${m}</span><div class="row" data-k="mpills"></div>
+      <span class="k">Noeud ${m}</span><div class="row" data-k="npills"></div>
+    </div>
     <div class="rate"><div class="num" data-k="rate">-</div>
       <div class="bar"><i data-k="bar"></i><span class="mark" style="left:${40 / MAX * 100}%"></span></div>
-      <div class="scale"><span>0</span><span>objectif 40</span><span>max 54</span></div></div>
+      <div class="scale"><span>0</span><span>cadence normale 40</span><span>max 54</span></div></div>
+    <div class="prod"><div class="num" data-k="prod">-</div>
+      <div class="bar"><i data-k="pbar"></i></div>
+      <div class="scale"><span data-k="pleft">-</span><span data-k="pquota">-</span></div></div>
     <table>
       <tr><td>Vibration (seuil 7,0)</td><td data-k="vib">-</td></tr>
       <tr><td>Température</td><td data-k="temp">-</td></tr>
@@ -146,9 +206,15 @@ function render(s) {
   document.getElementById("k-rate").innerHTML = `${fmt(k.rate, 0)} <small>/ 120</small>`;
   document.getElementById("k-base").textContent = fmt(k.baseline_rate, 0);
   document.getElementById("k-saved").textContent = k.pieces_saved_per_min !== undefined ? "+" + fmt(k.pieces_saved_per_min, 0) : "-";
-  document.getElementById("k-leader").textContent = (s.line && s.line.leader) || "-";
+  const chef = (s.line && s.line.leader) || null;
+  document.getElementById("k-leader").textContent = chef ? "noeud " + chef : "-";
+  const chefMachine = chef && s.machines[chef];
+  document.getElementById("k-leader-hint").textContent = chefMachine && chefMachine.status === "PANNE"
+    ? `la machine ${chef} est en panne, mais le noeud ${chef} fonctionne : il reste chef`
+    : "noeud élu (l'ordinateur), pas la machine : il change si le noeud s'arrête";
   document.getElementById("k-msg").textContent = fmt(s.msg_per_s, 1);
 
+  renderOrder(s.order);
   const box = document.getElementById("machines");
   const work = (s.line && s.line.work) || {};
   for (const m of ["A", "B", "C"]) {
@@ -158,12 +224,15 @@ function render(s) {
     const q = key => c.querySelector(`[data-k="${key}"]`);
     c.classList.toggle("dead", !d.node_alive && !d.machine_alive);
 
-    const pills = q("pills"); pills.replaceChildren();
-    pills.append(pill(d.status || "inconnu", STATE_CLS[d.status] || "s-gray"));
-    pills.append(pill(d.node_alive ? "noeud vivant" : "noeud mort", d.node_alive ? "s-ok" : "s-bad"));
-    pills.append(pill(d.machine_alive ? "machine en ligne" : "machine hors ligne", d.machine_alive ? "s-ok" : "s-bad"));
-    if (d.owner && d.owner !== m) pills.append(pill("adoptée par " + d.owner, "s-acc"));
-    if (d.present) pills.append(pill("opérateur présent", "s-warn"));
+    const leader = s.line && s.line.leader;
+    const mp = q("mpills"); mp.replaceChildren();
+    mp.append(pill(STATE_TXT[d.status] || d.status || "inconnu", STATE_CLS[d.status] || "s-gray"));
+    mp.append(pill(d.machine_alive ? "en ligne" : "hors ligne", d.machine_alive ? "s-ok" : "s-bad"));
+    if (d.present) mp.append(pill("opérateur présent", "s-warn"));
+    const np = q("npills"); np.replaceChildren();
+    np.append(pill(d.node_alive ? "vivant" : "arrêté", d.node_alive ? "s-ok" : "s-bad"));
+    if (leader === m && d.node_alive) np.append(pill("chef", "chef"));
+    if (d.owner && d.owner !== m) np.append(pill("machine pilotée par le noeud " + d.owner, "s-acc"));
 
     const stale = d.rate_age === null || d.rate_age > 5;
     q("rate").innerHTML = `${fmt(d.rate, 1)} <small>pièces/min${stale ? " (pas d'ordre récent)" : ""}</small>`;
@@ -172,6 +241,20 @@ function render(s) {
     q("temp").textContent = fmt(d.temperature, 1) + " °C";
     q("energy").textContent = fmt(d.energy, 2);
     q("work").textContent = work[m] !== undefined ? fmt(work[m], 1) : "-";
+    const o = s.order;
+    if (o) {
+      const done = o.produced[m], quota = o.quotas[m], left = Math.max(quota - done, 0);
+      q("prod").innerHTML = `${done} <small>/ ${quota} pièces faites</small>`;
+      q("pbar").style.width = (quota ? Math.min(100, done / quota * 100) : 0) + "%";
+      const stopped = ["PANNE", "DEAD"].includes(d.status) || !d.machine_alive;
+      q("pbar").classList.toggle("done", left === 0 && !stopped);
+      q("pleft").textContent = stopped && left === 0 && !o.finished
+        ? "arrêtée : son reste est fait par les autres"
+        : left === 0 ? "part terminée" : `reste ${left}`;
+      q("pquota").textContent = `quota ${quota}`;
+    } else {
+      q("prod").innerHTML = `- <small>aucune commande</small>`;
+    }
     q("hb").textContent = d.heartbeat_age === null ? "aucun (noeud absent)" : `il y a ${fmt(d.heartbeat_age, 1)} s`;
     const pb = c.querySelector('button[data-a="presence"]');
     pb.classList.toggle("on", d.presence_forced);

@@ -92,7 +92,11 @@ def encode_payload(topic: str, payload: Mapping[str, Any]) -> bytes:
     if topic == "fog/line/plan" and "assignments" in normalized:
         normalized["work"] = normalized.pop("assignments")
     if topic.endswith("/actuators") and "target" in normalized:
-        normalized = {"rate": normalized["target"], "ts": normalized.get("ts", 0.0)}
+        actuator = {"rate": normalized["target"], "ts": normalized.get("ts", 0.0)}
+        if normalized.get("order") is not None:
+            actuator["order"] = normalized["order"]
+            actuator["limit"] = normalized.get("limit")
+        normalized = actuator
     if topic.endswith("/state"):
         normalized.setdefault("machine", normalized.get("station", topic.split("/")[1]))
         normalized.setdefault("owner", normalized.get("id", ""))
@@ -111,7 +115,7 @@ def qos_for_topic(topic: str) -> int:
 def is_retained_topic(topic: str) -> bool:
     parts = topic.split("/")
     return (
-        topic in {"fog/leader", "fog/line/plan"}
+        topic in {"fog/leader", "fog/line/plan", "fog/line/order", "fog/line/quotas"}
         or len(parts) == 3 and parts[0] == "fog" and parts[2] == "state"
     )
 
@@ -183,10 +187,12 @@ def _decode_payload(topic: str, payload: dict[str, Any]) -> Any:
         return PeerState(owner, station, status, _number(payload["ts"]))
 
     if len(parts) == 3 and parts[0] == "fog" and parts[2] == "actuators":
-        return BusMessage(
-            topic,
-            {"rate": _number(payload.get("rate", payload.get("target")))},
-        )
+        actuator = {"rate": _number(payload.get("rate", payload.get("target")))}
+        if payload.get("order") is not None:
+            actuator["order"] = str(payload["order"])
+            limit = payload.get("limit")
+            actuator["limit"] = None if limit is None else int(_number(limit))
+        return BusMessage(topic, actuator)
 
     if topic == "fog/line/plan":
         work = payload.get("work", payload.get("assignments"))

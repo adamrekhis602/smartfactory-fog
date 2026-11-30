@@ -22,7 +22,7 @@ Guide complet pas à pas : [`Guide_PC_Adam.pdf`](Guide_PC_Adam.pdf).
 **Mise en route (Windows, Python 3.10+)**
 
     .\1_installer.bat        # crée le venv .venv et installe paho-mqtt + pytest
-    .\2_tester.bat           # 76 passed, 2 skipped
+    .\2_tester.bat           # 93 passed, 2 skipped
     .\3_verifier_broker.bat  # [OK] réseau, [OK] MQTT
     .\4_lancer_noeud.bat     # terminal 1 : noeud Fog A
     .\5_lancer_machine.bat   # terminal 2 : machine A

@@ -22,6 +22,7 @@ import paho.mqtt.client as mqtt
 MACHINES = ("A", "B", "C")
 ALIVE_WINDOW = 6.0  # meme regle que les noeuds : heure d'arrivee locale
 ACTIONS = {"panne", "reparer", "defaut", "presence"}
+ORDER_MAX = 10000  # garde-fou pour la saisie de la quantite
 HTML_PATH = Path(__file__).with_name("dashboard.html")
 
 
@@ -38,6 +39,12 @@ class Board:
         self.presence_on: set[str] = set()
         self.msg_count = 0
         self.msg_window: deque = deque()
+        # Ordre de fabrication : commande en cours, quotas du chef, compteurs des machines
+        self.order: dict = {}
+        self.chef_note: dict = {}  # dernier message « machine du chef en panne » par machine
+        self.opened_at = time.monotonic()  # les premiers messages sont d'anciens etats retenus
+        self.quotas: dict = {}
+        self.counters: dict = {}  # machine -> (commande, pieces faites)
 
     def event(self, text: str, kind: str = "info") -> None:
         self.events.appendleft({"t": time.strftime("%H:%M:%S"), "text": text, "kind": kind})
@@ -73,6 +80,15 @@ class Board:
                 self.put(m, kind, p.get("value"))
             elif kind == "presence":
                 self.put(m, "present", bool(p.get("present")))
+            elif kind == "production" and p.get("order") is not None:
+                order_id, produced = str(p.get("order")), int(p.get("produced") or 0)
+                previous = self.counters.get(m)
+                if previous and previous[0] == order_id:
+                    if produced > previous[1] and order_id == self.order.get("id"):
+                        self.order["seen_running"] = True  # on voit la commande avancer
+                    produced = max(previous[1], produced)  # un compteur ne recule jamais
+                self.counters[m] = (order_id, produced)
+                self._check_order_done()
             elif kind == "alive":
                 was = self.st[m].get("machine_alive")
                 self.put(m, "machine_alive", p.get("alive") is True)
@@ -100,18 +116,65 @@ class Board:
                 who = "par son noeud" if p.get("owner") == m else f"adopte par {p.get('owner')}"
                 self.event(f"Poste {m} : {p.get('status')} ({who})",
                            "warn" if p.get("status") != "NORMAL" else "ok")
+                if (p.get("status") == "PANNE" and old[0] != "PANNE" and self.line.get("leader") == m
+                        and time.monotonic() - self.chef_note.get(m, -1e9) > 30):
+                    self.chef_note[m] = time.monotonic()
+                    self.event(f"Machine {m} en panne : le noeud {m} reste chef "
+                               "(l'ordinateur fonctionne toujours, seule la machine est cassee)", "info")
         elif len(parts) == 3 and parts[1] in MACHINES and parts[2] == "actuators":
             self.put(parts[1], "rate", p.get("rate"))
         elif len(parts) == 3 and parts[1] in MACHINES and parts[2] == "alert":
             self.event(f"Alerte poste {parts[1]} : {p.get('type', '?')} (de {p.get('from', '?')})", "warn")
         elif parts[1:] == ["leader"]:
-            if self.line.get("leader") not in (None, p.get("leader")):
-                self.event(f"Nouveau chef : {p.get('leader')}", "warn")
+            if not p.get("leader"):
+                return  # noeud en train de s'arreter (il ne voit plus personne) : on l'ignore
+            previous = self.line.get("leader")
+            settling = time.monotonic() - self.opened_at < 8.0
+            if previous not in (None, p.get("leader")) and not settling:
+                # Vie des noeuds vue par le tableau de bord lui-meme (un noeud qui redemarre
+                # ne voit encore personne et annoncerait a tort que les autres sont morts).
+                age = self.age(previous, "heartbeat") if previous in MACHINES else None
+                if age is None:
+                    why = "election"
+                elif age > ALIVE_WINDOW:
+                    why = f"le noeud {previous} ne repond plus"
+                else:
+                    why = f"le noeud {p.get('leader')} est revenu : plus petit identifiant vivant"
+                self.event(f"Nouveau chef : noeud {p.get('leader')} ({why})", "warn")
             self.line["leader"] = p.get("leader")
             self.line["alive_list"] = p.get("alive")
         elif parts[1:] == ["line", "plan"]:
             self.line["work"] = p.get("work")
             self.line["plan_reason"] = p.get("reason")
+        elif parts[1:] == ["line", "order"] and p.get("id"):
+            if p.get("id") != self.order.get("id"):
+                self.order = {"id": str(p["id"]), "total": int(p.get("total") or 0),
+                              "started": time.monotonic(), "finished": None, "seen_running": False}
+                self.quotas = {}
+                self.event(f"Nouvelle commande {p['id']} : {self.order['total']} pieces", "cmd")
+        elif parts[1:] == ["line", "quotas"]:
+            if p.get("order") != self.order.get("id") or not isinstance(p.get("quotas"), dict):
+                return
+            old = self.quotas.get("quotas") or {}
+            new = {k: int(v) for k, v in p["quotas"].items()}
+            self.quotas = {"quotas": new, "transferred": int(p.get("transferred") or 0),
+                           "reason": p.get("reason")}
+            done = p.get("produced") or {}
+            if old and new != old:
+                gains = ", ".join(f"{m} +{new[m] - old.get(m, 0)}" for m in MACHINES
+                                  if new.get(m, 0) > old.get(m, 0))
+                losses = ", ".join(f"{m} {new[m] - old.get(m, 0)}" for m in MACHINES
+                                   if new.get(m, 0) < old.get(m, 0))
+                basis = p.get("basis") or {}
+                stopped = [m for m in MACHINES if basis.get(m) in ("PANNE", "DEAD", "HORS_LIGNE")]
+                if p.get("reason") == "equilibrage":
+                    text = f"Equilibrage (une machine a fini en avance) : {gains}, pris a {losses}"
+                elif stopped and any(new.get(m, 0) < old.get(m, 0) for m in stopped):
+                    who = ", ".join(f"{m} arretee a {done.get(m, '?')} pieces" for m in stopped)
+                    text = f"Redistribution ({who}) : {gains}"
+                else:
+                    text = f"Redistribution (etat des machines change) : {gains}, pris a {losses}"
+                self.event(text, "nego")
         elif parts[1:] == ["line", "kpi"]:
             self.line["kpi"] = {k: p.get(k) for k in ("rate", "baseline_rate", "pieces_saved_per_min")}
         elif len(parts) == 3 and parts[1] == "offload":
@@ -125,6 +188,43 @@ class Board:
                 self.event(f"  Chef attribue : {parts_txt or 'rien'}", "nego")
         elif parts[1:] == ["maintenance"]:
             self.event(f"Maintenance : {p}", "warn")
+
+    def produced(self, m: str) -> int:
+        c = self.counters.get(m)
+        return c[1] if c and c[0] == self.order.get("id") else 0
+
+    def _check_order_done(self) -> None:
+        total = self.order.get("total") or 0
+        if total and self.order.get("finished") is None:
+            if sum(self.produced(m) for m in MACHINES) >= total:
+                self.order["finished"] = time.monotonic()
+                if not self.order["seen_running"]:  # deja finie avant l'ouverture du tableau
+                    self.event(f"Commande {self.order['id']} deja terminee ({total} pieces)", "ok")
+                    return
+                took = self.order["finished"] - self.order["started"]
+                self.event(f"Commande {self.order['id']} terminee : {total} pieces en {took:.0f} s",
+                           "ok")
+
+    def order_snapshot(self) -> dict | None:
+        if not self.order:
+            return None
+        total = self.order["total"]
+        q = self.quotas.get("quotas") or {}
+        if not q:  # avant le premier message du chef : parts egales
+            base, extra = divmod(total, len(MACHINES))
+            q = {m: base + (1 if i < extra else 0) for i, m in enumerate(MACHINES)}
+        produced = {m: self.produced(m) for m in MACHINES}
+        end = self.order["finished"] or time.monotonic()
+        return {
+            "id": self.order["id"],
+            "total": total,
+            "produced_total": sum(produced.values()),
+            "produced": produced,
+            "quotas": q,
+            "transferred": self.quotas.get("transferred", 0),
+            "elapsed": round(end - self.order["started"], 1) if self.order["seen_running"] else None,
+            "finished": self.order["finished"] is not None,
+        }
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -154,6 +254,7 @@ class Board:
                 "events": list(self.events),
                 "msg_per_s": round(len(self.msg_window) / 10.0, 1),
                 "msg_total": self.msg_count,
+                "order": self.order_snapshot(),
             }
 
 
@@ -176,7 +277,7 @@ def main() -> int:
             board.connected = not rc.is_failure
             board.event(f"Connecte au broker {args.host}:{args.port}", "ok")
         for t in ("fog/#", "usine/+/alive", "usine/+/vibration", "usine/+/temperature",
-                  "usine/+/energy", "usine/+/presence"):
+                  "usine/+/energy", "usine/+/presence", "usine/+/production"):
             c.subscribe(t, qos=0)
 
     def on_disconnect(c, u, flags, rc, props):
@@ -230,10 +331,22 @@ def main() -> int:
                 n = int(self.headers.get("Content-Length", "0"))
                 req = json.loads(self.rfile.read(min(n, 4096)) or b"{}")
                 action, m = req.get("action"), req.get("machine")
-                assert action in ACTIONS and m in MACHINES
-            except (ValueError, AssertionError):
+                if action == "commande":
+                    quantity = int(req.get("quantity"))
+                    assert 1 <= quantity <= ORDER_MAX
+                else:
+                    assert action in ACTIONS and m in MACHINES
+            except (ValueError, TypeError, AssertionError):
                 return self._reply(400, b'{"ok":false}', "application/json")
-            if action == "presence":
+            if action == "commande":
+                order_id = f"CMD-{uuid.uuid4().hex[:6].upper()}"
+                with board.lock:
+                    board.event(f"Commande : nouvelle commande de {quantity} pieces", "cmd")
+                client.publish("fog/line/order",
+                               json.dumps({"id": order_id, "total": quantity,
+                                           "created_by": "tableau de bord", "ts": time.time()}),
+                               qos=1, retain=True)
+            elif action == "presence":
                 on = bool(req.get("on"))
                 with board.lock:
                     (board.presence_on.add if on else board.presence_on.discard)(m)
