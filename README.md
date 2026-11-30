@@ -122,6 +122,9 @@ Le code est le même dans les 3 dossiers PC. Après une modification faite dans 
 
 `config.bat`, `README.md`, les guides PDF et les scripts du broker (PC d'Adam) ne sont jamais copiés.
 
+Les guides PDF (`Guide_PC_*.pdf`) sont générés par `docs/generer_guides.py` (Microsoft Edge suffit) :
+après une évolution du projet, mettre ce fichier à jour puis lancer `python docs\generer_guides.py`.
+
 ## Tests
 
 Dans n'importe quel dossier PC (après `1_installer.bat`) : `2_tester.bat` → 93 passed, 2 skipped.
